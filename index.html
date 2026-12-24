@@ -21,6 +21,9 @@ button{font:18px/1 Bungee,system-ui,sans-serif;border:0;border-radius:14px;min-h
 button:active{transform:translateY(4px);box-shadow:0 1px 0 #b98a00}
 button:focus-visible{outline:3px solid #fff;outline-offset:3px}
 button.alt{background:#fff;box-shadow:0 5px 0 rgba(0,0,0,.3)}
+#lag{position:absolute;left:4px;top:50%;transform:translateY(-50%);padding:3px 8px;border-radius:9px;background:var(--ink);color:#fff;font-size:13px;line-height:1.3;pointer-events:none}
+#lag:empty{display:none}
+#lag.bad{background:var(--puck);color:var(--ink)}
 #pause{position:absolute;top:50%;right:4px;width:44px;height:44px;min-height:0;margin-top:-22px;padding:0;border-radius:50%;display:grid;place-items:center;background:var(--ink);box-shadow:none}
 #pause i{width:14px;height:16px;border:solid #fff;border-width:0 5px}
 .ov{position:absolute;inset:0;display:grid;grid-template-rows:minmax(0,1fr) minmax(0,1fr);z-index:2}
@@ -51,6 +54,7 @@ button:disabled{opacity:.6}
 <body>
 <div id="stage">
  <canvas id="c" aria-label="Masa de air hockey"></canvas>
+ <div id="lag" hidden></div>
  <button id="pause" aria-label="Pauză" hidden><i></i></button>
 
  <div class="ov" id="menu">
@@ -230,7 +234,8 @@ function step(dt) {
   });
   if (!p.on) return;
   const f = Math.exp(-FRICTION * dt); p.vx *= f; p.vy *= f;
-  p.x += p.vx * dt; p.y += p.vy * dt;
+  const q = net && !net.own && net.wait ? dt * .5 : dt;
+  p.x += p.vx * q; p.y += p.vy * q;
 
   const mine = net ? [G.m[1]] : G.m;
   for (const m of mine) {
@@ -259,7 +264,7 @@ function step(dt) {
   if (!net) { if (p.y < -PR) goal(1); else if (p.y > H + PR) goal(0); return; }
   if (!net.own) { p.y = clamp(p.y, -PR, H + PR); return; }                     // golul îl anunță cel care apără
   if (p.y > H + PR) { net.n += 2; goal(0); say({ t: 'goal', n: net.n, s: G.score }); }
-  else if (p.y < H / 2 && p.vy < 0) { net.own = false; net.n++; say({ t: 'give', n: net.n, p: [p.x, p.y, p.vx, p.vy] }); }
+  else if (p.y < H / 2 && p.vy < 0) { net.own = false; net.wait = net.ping > 35; net.n++; say({ t: 'give', n: net.n, p: [p.x, p.y, p.vx, p.vy] }); }
 }
 function walls(p) {
   if (p.x < PR) { p.x = PR; if (p.vx < 0) { bump(p.vx, 0, p.y); p.vx *= -WALL_E; } }
@@ -340,7 +345,7 @@ addEventListener('keyup', e => keys.delete(e.key.toLowerCase()));
 
 /* ---------- mersul partidei ---------- */
 let before = 'play';
-function show(id) { for (const o of ['menu', 'stop', 'end', 'net']) $(o).hidden = o !== id; $('pause').hidden = !!id; }
+function show(id) { for (const o of ['menu', 'stop', 'end', 'net']) $(o).hidden = o !== id; $('pause').hidden = !!id; $('lag').hidden = !!id || !net; }
 function start() {
   wake(); G.score = [0, 0]; sparks.length = 0;
   G.m.forEach((m, i) => { m.x = m.tx = 50; m.y = m.ty = i ? H * .85 : H * .15; m.id = null; });
@@ -349,9 +354,9 @@ function start() {
 function pause(why) {
   if (G.state !== 'play' && G.state !== 'goal') return;
   $('why').hidden = typeof why !== 'string'; $('why').textContent = why;
-  $('how').hidden = !net; if (net) $('how').textContent = (net.relay ? 'Conexiune prin server' : 'Conexiune directă') + (net.ping ? ', ' + net.ping + ' ms dus-întors' : '');
+  $('how').hidden = !net; if (net) $('how').textContent = (net.relay || net.turn ? 'Conexiune prin server' : 'Conexiune directă') + (net.ping ? ', ' + Math.round(net.ping) + ' ms dus-întors' : '');
   before = G.state; G.state = 'pause'; keys.clear(); for (const m of G.m) m.id = null; show('stop'); }
-function resume() { if (G.state !== 'pause') return; wake(); G.state = before; if (net) net.seen = performance.now(); show(null); }
+function resume() { if (G.state !== 'pause') return; wake(); G.state = before; if (net) fresh(); show(null); }
 function menu() { leave(); G.state = 'menu'; show('menu'); }
 function finish() {
   G.state = 'end'; const w = G.scorer;
@@ -378,7 +383,7 @@ $('end').onclick = e => { const a = e.target.dataset.a; if (a === 'da') { if (ne
 document.addEventListener('visibilitychange', () => { if (document.hidden && (G.state === 'play' || G.state === 'goal')) { pause(); say({ t: 'pause' }); } });
 
 /* ---------- rețea (WebRTC prin PeerJS) ---------- */
-const PRE = 'airhockey-doi-ro-';
+const PRE = 'airhockey-doi-ro3-';                       // se schimbă când se schimbă protocolul
 let peer = null, timer = 0;
 const say = m => { try { if (net && net.conn.open) net.conn.send(m); } catch (e) {} };
 const flip = a => [W - a[0], H - a[1], -a[2], -a[3]];
@@ -390,7 +395,7 @@ function look() {                                         // culorile: gazda e a
 }
 /* Întâi se încearcă legătura directă. Dacă nu iese în câteva secunde, mesajele trec printr-un server public MQTT. */
 const RELAYS = window.RELAYS || ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt'];
-let sess = 0, buses = [];
+let lan = false, sess = 0, buses = [];
 const enc = new TextEncoder(), dec = new TextDecoder();
 function bus(url, inbox, outbox, will, onUp, onMsg, onDown) {   // client MQTT 3.1.1 minimal, QoS 0
   const str = t => { const b = enc.encode(t); return [b.length >> 8, b.length & 255, ...b]; };
@@ -417,7 +422,22 @@ function bus(url, inbox, outbox, will, onUp, onMsg, onDown) {   // client MQTT 3
   return b;
 }
 
+// Adresele celuilalt telefon pot sosi înaintea răspunsului lui; le păstrăm până pot fi folosite
+if (window.RTCPeerConnection) {
+  const P = RTCPeerConnection.prototype, add = P.addIceCandidate, set = P.setRemoteDescription, wait = new WeakMap();
+  P.addIceCandidate = function (c) {
+    if (this.remoteDescription) return add.call(this, c);
+    wait.set(this, [...(wait.get(this) || []), c]); return Promise.resolve();
+  };
+  P.setRemoteDescription = function (d) {
+    return set.call(this, d).then(() => { const q = wait.get(this) || []; wait.delete(this); return Promise.all(q.map(c => add.call(this, c).catch(() => {}))); }).then(() => {});
+  };
+}
+let mic = null;
+const micOff = () => { if (mic) mic.getTracks().forEach(t => t.stop()); mic = null; };
+const micOn = async () => { if (!lan) return; try { micOff(); mic = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch (e) {} };
 function leave() {
+  micOff();
   clearTimeout(timer); sess++;
   const n = net, p = peer, bs = buses; if (n) say({ t: 'bye' });
   net = peer = null; buses = []; if (n) look();
@@ -433,16 +453,21 @@ const fail = (title, note) => { leave(); card(title, '', note); };
 
 function up(conn, fast, host, more) {                     // legătura e gata, directă sau prin server
   clearTimeout(timer);
-  net = { host, conn, fast, own: host, n: 0, k: 0, rk: 0, seen: performance.now(), sent: 0, asked: 0, ping: 0, hits: 0, rhits: 0, me: true, opp: false, ...more };
-  look(); card('Conectat!', '', 'Partida începe imediat.'); say({ t: 'again' });
+  net = { host, conn, fast, own: host, n: 0, k: 0, rk: 0, seen: performance.now(), sent: 0, shown: 0, ping: 0, best: 1e4, win: 4, ack: 0, at: new Map(), wait: false, hits: 0, rhits: 0, me: true, opp: false, ...more };
+  setTimeout(micOff, 1000); look(); card('Conectat!', '', 'Partida începe imediat.'); say({ t: 'again' });
 }
 function direct(c, host, my) {                            // WebRTC, de la telefon la telefon
   c.on('open', () => {
-    if (my !== sess || net) return;
+    if (my !== sess || net) return c.close();
     // al doilea canal, fără retransmitere: un pachet pierdut nu le întârzie pe următoarele
     const fast = c.peerConnection.createDataChannel('fast', { negotiated: true, id: 500, ordered: false, maxRetransmits: 0 });
     fast.onmessage = e => { if (net && net.fast === fast) state(JSON.parse(e.data)); };
     up(c, fast, host);
+    const mineNet = net;                                  // „directă" doar dacă nu trece printr-un server TURN
+    setTimeout(() => c.peerConnection.getStats().then(st => st.forEach(r => {
+      if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded')
+        mineNet.turn = [r.localCandidateId, r.remoteCandidateId].some(id => (st.get(id) || {}).candidateType === 'relay');
+    })).catch(() => {}), 1500);
   });
   c.on('data', m => { if (net && net.conn === c) got(m); });
   c.on('close', () => { if (net && net.conn === c) fail('Conexiune pierdută', 'Celălalt telefon s-a deconectat.'); });
@@ -455,9 +480,10 @@ function relayMsg(b, a) {
 }
 const down = b => { if (net && net.bus === b) fail('Conexiune pierdută', 'S-a întrerupt legătura cu serverul. Verifică internetul.'); };
 
-function hostGame() {
+async function hostGame() {
   leave(); full(); wake();
-  const my = sess, code = newCode(), id = PRE + code; let shown = false;
+  const my = sess; card('Un moment…', '', 'Pregătesc codul.'); await micOn(); if (my !== sess) return micOff();
+  const code = newCode(), id = PRE + code; let shown = false;
   const ok = () => { if (my === sess && !net && !shown) { shown = true; clearTimeout(timer); card('Codul jocului', code, 'Introdu codul pe celălalt telefon. Partida pornește singură.'); } };
   buses = RELAYS.map(u => bus(u, id + '/h', id + '/g', ['*', 4], ok, (b, a) => {
     if (my !== sess) return;
@@ -474,9 +500,10 @@ function hostGame() {
   me.on('disconnected', () => { if (my === sess && !net) setTimeout(() => { if (my === sess && !me.destroyed && me.disconnected) me.reconnect(); }, 1000); });
   me.on('error', e => { if (my === sess && !net && e.type === 'unavailable-id') hostGame(); });
 }
-function joinGame(code) {
+async function joinGame(code) {
   leave(); full(); wake();
-  const my = sess, id = PRE + code, mine = Math.random().toString(36).slice(2, 10); let started = false, missing = false;
+  const my = sess; card('Un moment…', '', 'Caut celălalt telefon.'); await micOn(); if (my !== sess) return micOff();
+  const id = PRE + code, mine = Math.random().toString(36).slice(2, 10); let started = false, missing = false;
   const relay = () => {
     if (my !== sess || net || started) return; started = true; clearTimeout(timer);
     if (peer) { peer.destroy(); peer = null; }
@@ -496,15 +523,22 @@ function joinGame(code) {
   const me = peer = new Peer(window.PEER_OPTS);
   card('Un moment…', '', 'Caut celălalt telefon.');
   timer = setTimeout(relay, 9000);
-  me.on('open', () => { if (my !== sess || net || started) return; clearTimeout(timer); timer = setTimeout(relay, 6000); direct(me.connect(id, { reliable: true, serialization: 'json' }), false, my); });
-  me.on('error', e => { if (my !== sess || net || started) return; missing = e.type === 'peer-unavailable'; relay(); });
+  me.on('open', () => { if (my !== sess || net || started) return; clearTimeout(timer); 
+    let left = 2;
+    const go = () => {                                    // două încercări directe, apoi serverul
+      if (my !== sess || net || started) return; if (!left--) return relay();
+      direct(me.connect(id, { reliable: true, serialization: 'json' }), false, my); timer = setTimeout(go, 6000);
+    }; go(); });
+  me.on('error', e => { if (my !== sess || net || started) return; 
+    if (e.type === 'webrtc') return;                      // o eroare trecătoare nu înseamnă că legătura directă a eșuat
+    missing = e.type === 'peer-unavailable'; relay(); });
 }
 function ready() {                                        // partida începe când ambii au spus da
   const o = $('opp'); if (o) o.textContent = net.opp ? 'Vrea revanșa!' : '';
   if (net.me && G.state === 'end') { const q = document.querySelector('#end .b .q'); q.textContent = 'Așteptăm adversarul…'; document.querySelector('#end .b [data-a=da]').hidden = true; }
   if (net.host && net.me && net.opp) { net.n += 10; say({ t: 'start', n: net.n }); begin(); }
 }
-function begin() { net.me = net.opp = false; net.own = net.host; net.seen = performance.now(); start(); }
+function begin() { net.me = net.opp = false; net.own = net.host; net.wait = false; fresh(); start(); }
 
 function got(m) {                                         // mesaje sigure, în ordine
   net.seen = performance.now(); const p = G.puck;
@@ -512,10 +546,9 @@ function got(m) {                                         // mesaje sigure, în 
   else if (m.t === 'start') { net.n = m.n; begin(); }
   else if (m.t === 'pause') pause('Adversarul a pus pauză.');
   else if (m.t === 'resume') resume();
-  else if (m.t === 'ping') say({ t: 'pong', at: m.at });
-  else if (m.t === 'pong') net.ping = Math.round(performance.now() - m.at);
+
   else if (m.t === 'bye') fail('Adversarul a ieșit', 'Puteți începe oricând un joc nou.');
-  else if (m.t === 'give' && m.n > net.n) { net.n = m.n; net.own = true; put(m.p); }
+  else if (m.t === 'give' && m.n > net.n) { net.n = m.n; net.own = true; net.wait = false; put(m.p); }
   else if (m.t === 'goal' && m.n > net.n) { net.n = m.n; net.own = false; goal(1); G.score = [m.s[1], m.s[0]]; }
 }
 function put(a) {
@@ -523,28 +556,44 @@ function put(a) {
   [p.x, p.y, p.vx, p.vy] = flip(a); ex = x - p.x; ey = y - p.y;
   if (Math.hypot(ex, ey) > 60) ex = ey = 0;
 }
-function state(d) {                                       // starea trimisă de ~60 de ori pe secundă
-  const [k, n, hits, x, y, puck] = d;
-  if (k <= net.rk) return; net.rk = k; net.seen = performance.now();
+function state(d) {                                       // starea celuilalt telefon
+  const [k, n, hits, x, y, puck, ack] = d, now = performance.now();
+  if (ack > net.ack) {                                    // cât a durat drumul dus-întors al pachetului confirmat
+    net.ack = ack; const t = net.at.get(ack);
+    if (t) {
+      const r = now - t; net.ping = net.ping ? net.ping * .85 + r * .15 : r; net.best = Math.min(net.best + .5, r);
+      net.win = r > net.best + 70 ? Math.max(2, net.win * .8) : Math.min(net.relay ? 8 : 14, net.win + .2);
+    }
+    for (const q of net.at.keys()) if (q <= ack) net.at.delete(q);
+  }
+  if (k <= net.rk) return; net.rk = k; net.seen = now;
   G.m[0].tx = W - x; G.m[0].ty = H - y;
   if (!puck || G.state !== 'play' || n < net.n || (n === net.n && net.own)) return;
-  net.n = n; net.own = false; put(puck);
+  net.n = n; net.own = net.wait = false; put(puck);
   if (hits !== net.rhits) { net.rhits = hits; hit(Math.hypot(puck[2], puck[3]), G.puck.x, G.puck.y); }
 }
+/* Trimite doar cât apucă să ajungă: dacă prea multe pachete sunt încă pe drum, sare peste cadru.
+   Astfel nu se formează coadă, iar celălalt vede mereu poziția cea mai nouă, nu o reluare. */
 function sync(now) {
-  if (now - net.sent > (net.relay ? 32 : 14) && net.fast.readyState === 'open') {
-    net.sent = now; const p = G.puck, m = G.m[1], r = v => Math.round(v * 100) / 100;
-    try { net.fast.send(JSON.stringify([++net.k, net.n, net.hits, r(m.x), r(m.y), net.own && p.on && G.state === 'play' ? [r(p.x), r(p.y), r(p.vx), r(p.vy)] : 0])); } catch (e) {}
+  const busy = net.k - net.ack >= net.win;
+  if (now - net.sent > (busy ? 250 : net.relay ? 32 : 14) && net.fast.readyState === 'open' && !(net.fast.bufferedAmount > 2000)) {
+    net.sent = now; const p = G.puck, m = G.m[1], r = v => Math.round(v * 10) / 10;
+    net.at.set(++net.k, performance.now());
+    try { net.fast.send(JSON.stringify([net.k, net.n, net.hits, r(m.x), r(m.y), net.own && p.on && G.state === 'play' ? [r(p.x), r(p.y), r(p.vx), r(p.vy)] : 0, net.rk])); } catch (e) {}
   }
-  if (now - net.asked > 1000) { net.asked = now; say({ t: 'ping', at: now }); }
+  if (now - net.shown > 500) {
+    net.shown = now; const l = $('lag'), v = Math.round(net.ping);
+    l.textContent = net.ping ? (net.relay || net.turn ? 'server ' : 'direct ') + v + ' ms' : ''; l.className = v > 150 ? 'bad' : '';
+  }
   if (now - net.seen > 2500) { pause('Conexiunea s-a întrerupt. Apasă Continuă când revine.'); say({ t: 'pause' }); }
 }
+const fresh = () => { net.at.clear(); net.ack = net.k; net.seen = performance.now(); };   // după pauză nu măsura pauza
 const newCode = () => String(1000 + Math.floor(Math.random() * 9000));
 $('two').onclick = () => { show('net'); $('pick').hidden = false; $('wait').hidden = true; };
 $('host').onclick = hostGame;
 $('join').onsubmit = e => { e.preventDefault(); const c = $('num').value.replace(/\D/g, ''); if (c.length === 4) { $('num').blur(); joinGame(c); } else $('num').focus(); };
 // Chrome ascunde adresele locale din WebRTC până când site-ul are permisiunea de microfon
-const lanOk = () => { $('lan').hidden = true; $('lanp').textContent = 'Legătura directă pe Wi-Fi este permisă.'; };
+const lanOk = () => { lan = true; $('lan').hidden = true; $('lanp').textContent = 'Legătura directă pe Wi-Fi este permisă.'; };
 $('lan').onclick = async () => {
   try { const m = await navigator.mediaDevices.getUserMedia({ audio: true }); m.getTracks().forEach(t => t.stop()); lanOk(); }
   catch (e) { $('lanp').textContent = 'Permisiunea nu a fost acordată. Jocul merge și fără ea, prin server.'; }
